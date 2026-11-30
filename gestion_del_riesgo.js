@@ -1,15 +1,35 @@
 // ==UserScript==
 // @name         GESTION DEL RIESGO
 // @namespace    http://tampermonkey.net/
-// @version      3.3
-// @description  Script GESI PRO FULL v3.3 — reset forzado al cambiar doc, protección manual, debounce en validadores
+// @version      3.4
+// @description  Script GESI PRO FULL v3.4 — reset forzado al cambiar doc, protección manual, debounce, autocompletar por cédula (Comprobador + Supersalud) y género según edad
 // @match        https://gesiapps.saludcapital.gov.co/GESI_sistemas/GESI_Form*
-// @grant        none
+// @grant        GM_xmlhttpRequest
+// @connect      appb.saludcapital.gov.co
+// @connect      pqrdsuperargo.supersalud.gov.co
 // @run-at       document-end
 // ==/UserScript==
 
 (function () {
 'use strict';
+
+// ⚠ PON AQUÍ EL ID DE LA FECHA DE NACIMIENTO (sin #), ej: 'valorControl22095'
+const ID_FECHA = 'valorControl22115';
+
+const BASE_COMPROBADOR = 'https://appb.saludcapital.gov.co/comprobadordederechos/';
+const BASE_SUPERSALUD  = 'https://pqrdsuperargo.supersalud.gov.co/api/api/adres/';
+
+const TIPO_DOC_GESI_A_SUPERSALUD = {
+    '59': '0',    // Cédula de Ciudadanía
+    '61': '1',    // Tarjeta de Identidad
+    '60': '8',    // Registro Civil
+    '62': '2',    // Cédula de Extranjería
+    '2482': '13', // PPT
+};
+
+const SEXO_SUPERSALUD_A_GESI = { 1: '67', 2: '68' };
+const CLASE_AVISO_SEXO  = 'aviso-sexo-revisar';
+const CLASE_AVISO_FECHA = 'aviso-fecha-revisar';
 
 const style = document.createElement('style');
 style.innerHTML = `
@@ -22,17 +42,24 @@ document.head.appendChild(style);
 const bgAuto  = 'rgba(100,180,255,0.3)';
 let ultimoError = '';
 
-
 const camposManual = new Set();
-
 
 let timerDoc = null;
 let timerTel = null;
+
+let autocompletando = false;
+let running = false;
+let lastClave = '';
+let timerAutofill = null;
 
 // CAMPOS
 
 function campos() {
     return {
+        nombre1:          document.querySelector('#valorControl22086'),
+        nombre2:          document.querySelector('#valorControl22087'),
+        apellido1:        document.querySelector('#valorControl22088'),
+        apellido2:        document.querySelector('#valorControl22089'),
         num_doc:          document.querySelector('#valorControl22091'),
         tipo_doc:         document.querySelector('#valorControl22090'),
         nacionalidad:     document.querySelector('#valorControl22098'),
@@ -45,7 +72,7 @@ function campos() {
         pio:              document.querySelector('#valorControl22114'),
         etapa_gestacion:  document.querySelector('#valorControl22131'),
         edad:             document.querySelector('#valorControl22690'),
-        fecha_nacimiento: document.querySelector('#AQUI_ID_FECHA'),
+        fecha_nacimiento: document.getElementById(ID_FECHA),
         conducta_suicida:    document.querySelector('#valorControl22220'),
         bullying:            document.querySelector('#valorControl22221'),
         violencia:           document.querySelector('#valorControl22222'),
@@ -134,23 +161,28 @@ function aplicarTipoDoc(v, forzar) {
     }
 }
 
-function aplicarSexo(forzar) {
+// Género / orientación / identidad según sexo y edad (>= 14 años o CC)
+// fechaExtra: fecha obtenida por el autocompletado (por si el campo de fecha no existe)
+function aplicarSexo(forzar, fechaExtra) {
     const c   = campos();
     const t   = parseInt(c.tipo_doc?.value);
     const s   = c.sexo?.value;
-    const eCC = (t === 59);
     const set = forzar ? setForzado : setAuto;
 
+    let edad = fechaExtra ? calcEdad(fechaExtra) : null;
+    if (edad === null || isNaN(edad)) edad = resolverEdad();
+    const esMayor14 = (t === 59) || (edad !== null && !isNaN(edad) && edad >= 14);
+
     if (s === '68') {
-        set(c.genero,           eCC ? '71'   : '4513');
-        set(c.orientacion,      eCC ? '4024' : '4028');
-        set(c.identidad_genero, eCC ? '4514' : '4020');
+        set(c.genero,           esMayor14 ? '71'   : '4513');
+        set(c.orientacion,      esMayor14 ? '4024' : '4028');
+        set(c.identidad_genero, esMayor14 ? '4514' : '4020');
     }
 
     if (s === '67') {
-        set(c.genero,           eCC ? '70'   : '4513');
-        set(c.orientacion,      eCC ? '4024' : '4028');
-        set(c.identidad_genero, eCC ? '4515' : '4020');
+        set(c.genero,           esMayor14 ? '70'   : '4513');
+        set(c.orientacion,      esMayor14 ? '4024' : '4028');
+        set(c.identidad_genero, esMayor14 ? '4515' : '4020');
     }
 }
 
@@ -196,11 +228,13 @@ function validarTelefono() {
 
 function calcEdad(f) {
     if (!f) return null;
+    f = String(f).trim();
     let p = f.includes('/') ? f.split('/') : f.split('-');
     if (p.length !== 3) return null;
     let d = f.includes('/')
         ? new Date(p[2], p[1]-1, p[0])
         : new Date(p[0], p[1]-1, p[2]);
+    if (isNaN(d.getTime())) return null;
     let h = new Date();
     let e = h.getFullYear() - d.getFullYear();
     if (h.getMonth() < d.getMonth() ||
@@ -250,6 +284,7 @@ function validarEdadVsDocumento() {
 function controlarGestacion() {
     const c    = campos();
     const edad = resolverEdad();
+    if (!c.etapa_gestacion) return;
 
     if (c.sexo?.value === '68' && edad >= 11) {
         c.etapa_gestacion.disabled = false;
@@ -283,9 +318,371 @@ function resaltarCamposObligatorios() {
             el.style.backgroundColor = 'rgba(100,180,255,0.15)';
     });
 }
+
+// ─────────────────────────────────────────────
+// AUTOCOMPLETAR POR CÉDULA
+// ─────────────────────────────────────────────
+
+function setValue(el, value) {
+    if (!el) return false;
+    const v = value ?? '';
+    el.focus();
+    el.value = v;
+
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+
+    el.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, key: 'Tab' }));
+    el.dispatchEvent(new KeyboardEvent('keyup', { bubbles: true, key: 'Tab' }));
+
+    el.dispatchEvent(new Event('blur', { bubbles: true }));
+    return true;
+}
+
+function setValueSiExiste(el, value) {
+    if (!el || !value) return false;
+    if (el.tagName === 'SELECT' && !Array.from(el.options).some((o) => o.value === String(value))) return false;
+    return setValue(el, value);
+}
+
+function extraerCampo(html, name) {
+    const regex = new RegExp('name="' + name + '"[^>]*value="([^"]*)"');
+    const m = html.match(regex);
+    return m ? m[1] : '';
+}
+
+function gmRequest(opts) {
+    // En Tampermonkey: usa GM_xmlhttpRequest como siempre
+    if (typeof GM_xmlhttpRequest === 'function') {
+        return new Promise((resolve, reject) => {
+            GM_xmlhttpRequest(Object.assign({ timeout: 20000 }, opts, {
+                onload: resolve,
+                onerror: reject,
+                ontimeout: () => reject(new Error('timeout')),
+            }));
+        });
+    }
+    // Dentro de la app (1.0.45 o superior): la consulta la hace Python
+    const api = window.pywebview && window.pywebview.api;
+    if (!api || typeof api.cd_http_request !== 'function') {
+        return Promise.reject(new Error('puente de la app no disponible (¿app anterior a 1.0.45?)'));
+    }
+    return api.cd_http_request(Object.assign({ timeout: 20000 }, opts)).then((r) => {
+        if (!r || !r.ok) throw new Error((r && r.error) || 'error de red');
+        return r;
+    });
+}
+
+function limpiar(s) {
+    return String(s ?? '').trim();
+}
+
+function formatearFechaISO(iso) {
+    const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(iso || '').trim());
+    if (!m) return String(iso || '').trim();
+    const el = campos().fecha_nacimiento;
+    if (el && el.type === 'date') return m[1] + '-' + m[2] + '-' + m[3];
+    return m[3] + '/' + m[2] + '/' + m[1];
+}
+
+function normalizarApellidos(s) {
+    return String(s || '')
+        .normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+        .toUpperCase()
+        .split(/\s+/).filter(Boolean)
+        .sort().join(' ');
+}
+
+function numeroCoincide(d, documento) {
+    const quitarCeros = (s) => String(s).replace(/\D/g, '').replace(/^0+/, '');
+    const esperado = quitarCeros(documento);
+    for (const [k, v] of Object.entries(d)) {
+        if (!/(identific|documento|numero|nro|cedula|^id$)/i.test(k)) continue;
+        if (typeof v !== 'string' && typeof v !== 'number') continue;
+        const digitos = quitarCeros(v);
+        if (digitos && digitos !== esperado) return false;
+    }
+    return true;
+}
+
+function mostrarAviso(campo, clase, texto) {
+    if (!campo || !campo.parentNode) return;
+    const div = document.createElement('div');
+    div.className = clase;
+    div.textContent = texto;
+    Object.assign(div.style, {
+        color: '#b30000', background: '#ffe6e6', padding: '6px',
+        marginTop: '4px', border: '1px solid #ff9999', borderRadius: '4px', fontSize: '12px'
+    });
+    campo.parentNode.appendChild(div);
+}
+
+function quitarAviso(clase) {
+    document.querySelectorAll('.' + clase).forEach((a) => a.remove());
+}
+
+function mostrarAvisoSexo(motivo) {
+    quitarAviso(CLASE_AVISO_SEXO);
+    mostrarAviso(
+        campos().sexo, CLASE_AVISO_SEXO,
+        '⚠ No se pudo obtener el sexo automáticamente (' + motivo + '). Revíselo a mano: puede tener un valor anterior.'
+    );
+}
+
+function mostrarAvisoFecha() {
+    quitarAviso(CLASE_AVISO_FECHA);
+    mostrarAviso(
+        campos().fecha_nacimiento, CLASE_AVISO_FECHA,
+        '⚠ No se obtuvo la fecha de nacimiento (Supersalud no está disponible). Digítela a mano.'
+    );
+}
+
+function parseTablasComprobador(doc) {
+    const TABLAS_IDS = [
+        'MainContent_grdContributivo',
+        'MainContent_grdBUDA',
+        'MainContent_grdSisben',
+        'MainContent_grdPoblacionEspecial',
+        'MainContent_grdSubsidiado',
+    ];
+
+    const registros = [];
+    TABLAS_IDS.forEach((id) => {
+        const tabla = doc.getElementById(id);
+        if (!tabla) return;
+
+        const filas = Array.from(tabla.querySelectorAll('tr'));
+        const headerRow = filas.find((f) => f.querySelector('th'));
+        if (!headerRow) return;
+
+        const headers = Array.from(headerRow.querySelectorAll('th')).map((th) => th.textContent.trim());
+
+        filas.forEach((fila) => {
+            if (fila === headerRow || fila.classList.contains('RowEmpty')) return;
+            const celdas = Array.from(fila.querySelectorAll('td')).map((td) => td.textContent.trim());
+            if (!celdas.length) return;
+
+            const registro = {};
+            headers.forEach((h, i) => (registro[h] = celdas[i] || ''));
+            registro._fuente = id;
+            registros.push(registro);
+        });
+    });
+    return registros;
+}
+
+async function consultarComprobador(documento) {
+    const r1 = await gmRequest({ method: 'GET', url: BASE_COMPROBADOR + 'Consulta.aspx' });
+    const html1 = r1.responseText || '';
+
+    const body = new URLSearchParams({
+        __EVENTTARGET: '',
+        __EVENTARGUMENT: '',
+        __LASTFOCUS: '',
+        __VIEWSTATE: extraerCampo(html1, '__VIEWSTATE'),
+        __VIEWSTATEGENERATOR: extraerCampo(html1, '__VIEWSTATEGENERATOR'),
+        __PREVIOUSPAGE: extraerCampo(html1, '__PREVIOUSPAGE'),
+        __EVENTVALIDATION: extraerCampo(html1, '__EVENTVALIDATION'),
+        'ctl00$MainContent$txtConsecutivo': '',
+        'ctl00$MainContent$txtNoId': documento,
+        'ctl00$MainContent$txtFichaSisben': '',
+        'ctl00$MainContent$txtPriApellido': '',
+        'ctl00$MainContent$txtSegApellido': '',
+        'ctl00$MainContent$txtPriNombre': '',
+        'ctl00$MainContent$txtSegNombre': '',
+        'ctl00$ctl12': 'ctl00$MainContent$cmdConsultar',
+        __ASYNCPOST: 'true',
+        'ctl00$MainContent$cmdConsultar': 'Consultar',
+    }).toString();
+
+    const r2 = await gmRequest({
+        method: 'POST',
+        url: BASE_COMPROBADOR + 'Consulta.aspx',
+        headers: {
+            'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+            'X-MicrosoftAjax': 'Delta=true',
+            'X-Requested-With': 'XMLHttpRequest',
+        },
+        data: body,
+    });
+
+    if ((r2.responseText || '').indexOf('No se encontr') !== -1) return null;
+
+    const r3 = await gmRequest({ method: 'GET', url: BASE_COMPROBADOR + 'Resultados.aspx' });
+    const doc = new DOMParser().parseFromString(r3.responseText || '', 'text/html');
+    const r = parseTablasComprobador(doc)[0];
+    if (!r) return null;
+
+    return {
+        nombre1:   limpiar(r['Primer Nombre']),
+        nombre2:   limpiar(r['Segundo Nombre']),
+        apellido1: limpiar(r['Primer Apellido']),
+        apellido2: limpiar(r['Segundo Apellido']),
+        fecha:     limpiar(r['Fecha Nacimiento']),
+    };
+}
+
+async function consultarSupersalud(documento, codigoTipo) {
+    const r = await gmRequest({
+        method: 'GET',
+        url: BASE_SUPERSALUD + codigoTipo + '/' + encodeURIComponent(documento),
+        headers: { Accept: 'application/json' },
+    });
+    // status 0 o 5xx = Supersalud caído (se distingue de "no encontrado")
+    if (typeof r.status === 'number' && (r.status === 0 || r.status >= 500)) {
+        throw new Error('Supersalud caído (status ' + r.status + ')');
+    }
+    if (r.status < 200 || r.status >= 300) return null;
+
+    let d;
+    try { d = JSON.parse(r.responseText || ''); } catch (e) { return null; }
+    if (!d || typeof d !== 'object') return null;
+
+    return {
+        nombre1:   limpiar(d.nombre),
+        nombre2:   limpiar(d.s_nombre),
+        apellido1: limpiar(d.apellido),
+        apellido2: limpiar(d.s_apellido),
+        fecha:     formatearFechaISO(d.fecha_nacimiento),
+        sexo:      SEXO_SUPERSALUD_A_GESI[d.sexo] || '',
+        numeroOk:  numeroCoincide(d, documento),
+    };
+}
+
+async function buscarPersona(documento, tipoDoc) {
+    let base = null;
+    try {
+        base = await consultarComprobador(documento);
+    } catch (e) {
+        console.warn('[Autocompletar cédula] Falló Comprobador de Derechos:', e);
+    }
+
+    const codigoTipo = TIPO_DOC_GESI_A_SUPERSALUD[tipoDoc];
+    let sup = null;
+    let motivoSexo = '';
+    let supCaido = false;
+
+    if (codigoTipo === undefined) {
+        motivoSexo = 'este tipo de documento no está configurado para Supersalud';
+    } else {
+        try {
+            sup = await consultarSupersalud(documento, codigoTipo);
+            if (!sup) motivoSexo = 'Supersalud no encontró a la persona con este tipo de documento';
+        } catch (e) {
+            console.warn('[Autocompletar cédula] Falló Supersalud:', e);
+            motivoSexo = 'falló la consulta a Supersalud';
+            supCaido = true;
+        }
+    }
+
+    // Los nombres y los apellidos se toman completos de UNA sola fuente (Comprobador primero)
+    const persona = {};
+    [base, sup].forEach((fuente) => {
+        if (!fuente) return;
+        if (!persona.nombre1 && fuente.nombre1) {
+            persona.nombre1 = fuente.nombre1;
+            persona.nombre2 = fuente.nombre2;
+        }
+        if (!persona.apellido1 && fuente.apellido1) {
+            persona.apellido1 = fuente.apellido1;
+            persona.apellido2 = fuente.apellido2;
+        }
+        if (!persona.fecha && fuente.fecha) persona.fecha = fuente.fecha;
+    });
+
+    if (sup && !motivoSexo) {
+        const apBase = base ? (base.apellido1 + ' ' + base.apellido2) : '';
+        const apSup  = sup.apellido1 + ' ' + sup.apellido2;
+        if (!sup.sexo) {
+            motivoSexo = 'Supersalud no entregó un sexo válido';
+        } else if (!base) {
+            motivoSexo = 'no se pudo verificar la persona con el Comprobador de Derechos';
+        } else if (!sup.numeroOk) {
+            motivoSexo = 'el número de documento de Supersalud no coincide';
+        } else if (!base.apellido1 || normalizarApellidos(apBase) !== normalizarApellidos(apSup)) {
+            motivoSexo = 'los apellidos de Supersalud no coinciden con los del Comprobador';
+        } else {
+            persona.sexo = sup.sexo;
+        }
+    }
+
+    // Solo si Supersalud está caído se acepta sin fecha
+    const completa  = persona.nombre1 && persona.apellido1 && persona.fecha;
+    const aceptable = supCaido ? (persona.nombre1 && persona.apellido1) : completa;
+    return { persona: aceptable ? persona : null, motivoSexo };
+}
+
+function showManualAlert() {
+    alert('No se encontró la cédula o hubo un error. Por favor, llena los campos manualmente.');
+}
+
+async function tryAutofill() {
+    const c = campos();
+    if (!c.num_doc) return;
+
+    const cedula = (c.num_doc.value || '').trim();
+    if (!cedula || !/^\d+$/.test(cedula)) return;
+    if (running) { scheduleAutofill(); return; }
+
+    const tipoDoc = c.tipo_doc ? String(c.tipo_doc.value || '') : '';
+
+    const clave = tipoDoc + '|' + cedula;
+    if (clave === lastClave) return;
+
+    lastClave = clave;
+    running = true;
+    quitarAviso(CLASE_AVISO_SEXO);
+    quitarAviso(CLASE_AVISO_FECHA);
+
+    try {
+        const { persona, motivoSexo } = await buscarPersona(cedula, tipoDoc);
+        if (!persona) {
+            showManualAlert();
+            return;
+        }
+
+        autocompletando = true;
+        try {
+            const f = campos();
+            setValue(f.nombre1,   persona.nombre1   || '');
+            setValue(f.nombre2,   persona.nombre2   || '');
+            setValue(f.apellido1, persona.apellido1 || '');
+            setValue(f.apellido2, persona.apellido2 || '');
+
+            if (persona.fecha) {
+                setValue(f.fecha_nacimiento, persona.fecha);
+            } else {
+                mostrarAvisoFecha();
+            }
+
+            const sexoLleno = setValueSiExiste(f.sexo, persona.sexo);
+            if (sexoLleno) {
+                aplicarSexo(true, persona.fecha);
+            } else {
+                mostrarAvisoSexo(motivoSexo || 'la opción de sexo no existe en el formulario');
+            }
+        } finally {
+            autocompletando = false;
+        }
+    } catch (e) {
+        console.warn('[Autocompletar cédula] Error:', e);
+        showManualAlert();
+    } finally {
+        running = false;
+    }
+}
+
+function scheduleAutofill() {
+    clearTimeout(timerAutofill);
+    timerAutofill = setTimeout(tryAutofill, 2500);
+}
+
+// ─────────────────────────────────────────────
+// LISTENERS
+// ─────────────────────────────────────────────
 function iniciarListeners() {
 
-    // FIX 1: Cambio de tipo_doc → reset forzado de nacionalidad y PDI
+    // Cambio de tipo_doc → reset forzado de nacionalidad y PDI
     const tipoDoc = document.querySelector('#valorControl22090');
     if (tipoDoc) {
         tipoDoc.addEventListener('change', () => {
@@ -293,15 +690,16 @@ function iniciarListeners() {
         });
     }
 
-    // FIX 1: Cambio de sexo → reset forzado de genero/orientacion/identidad
+    // Cambio de sexo → reset forzado de género/orientación/identidad
     const sexo = document.querySelector('#valorControl22100');
     if (sexo) {
         sexo.addEventListener('change', () => {
+            if (!autocompletando) quitarAviso(CLASE_AVISO_SEXO);
             aplicarSexo(true);
         });
     }
 
-    // FIX 2: Marcar como "manual" los campos auto cuando el usuario los cambia
+    // Marcar como "manual" los campos auto cuando el usuario los cambia
     const idsAutoProtegidos = [
         '#valorControl22098', // nacionalidad
         '#valorControl22104', // etnia
@@ -321,23 +719,23 @@ function iniciarListeners() {
         if (el) {
             el.addEventListener('change', () => {
                 camposManual.add(el.id);
-                el.style.backgroundColor = ''; // quitar color auto si fue cambiado a mano
+                el.style.backgroundColor = '';
             });
         }
     });
 
-    // FIX 3: Debounce 900ms para número de documento
+    // Debounce 900ms para número de documento
     const numDoc = document.querySelector('#valorControl22091');
     if (numDoc) {
         numDoc.addEventListener('input', () => {
             clearTimeout(timerDoc);
-            numDoc.style.border = ''; // limpiar error mientras escribe
+            numDoc.style.border = '';
             ultimoError = '';
             timerDoc = setTimeout(validarNumDoc, 900);
         });
     }
 
-    // FIX 3: Debounce 900ms para teléfono
+    // Debounce 900ms para teléfono
     const tel = document.querySelector('#valorControl22218');
     if (tel) {
         tel.addEventListener('input', () => {
@@ -347,17 +745,29 @@ function iniciarListeners() {
             timerTel = setTimeout(validarTelefono, 900);
         });
     }
+
+    // Autocompletar: al escribir el documento o cambiar el tipo de documento
+    ['blur', 'change', 'keyup'].forEach((ev) => {
+        document.addEventListener(ev, (e) => {
+            const id = e.target && e.target.id;
+            if (!id) return;
+            if (id === 'valorControl22091') {
+                scheduleAutofill();
+            } else if (id === 'valorControl22090' && ev === 'change') {
+                scheduleAutofill();
+            }
+        }, true);
+    });
 }
 
 // ─────────────────────────────────────────────
 // LOOP — solo lógica que no depende de escritura activa
-// validarNumDoc y validarTelefono ya NO están aquí
 // ─────────────────────────────────────────────
 setInterval(() => {
     const c = campos();
     if (!c.tipo_doc) return;
 
-    aplicarTipoDoc(c.tipo_doc.value, false); // modo normal (no forzar)
+    aplicarTipoDoc(c.tipo_doc.value, false);
     aplicarSexo(false);
     aplicarCamposAuto();
     setTimeout(controlarGestacion, 200);
@@ -367,7 +777,6 @@ setInterval(() => {
 
 }, 400);
 
-// Arrancar listeners
 iniciarListeners();
 
 })();
