@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         TAMIZAJES SALUD MENTAL
 // @namespace    UTIS_GESI
-// @version      1.8
-// @description  Tamizaje salud mental (Id_Base 119): datos de la institución (incluido el NIT, de diligenciamiento libre) sincronizados entre páginas de la misma ficha (cada número de ficha es independiente) respetando lo último guardado, autocompletar por cédula (Comprobador de Derechos + Supersalud: nombres, apellidos, fecha, sexo, afiliación y EAPB), cascada documento/sexo/género, estado civil por edad y validador edad/documento.
+// @version      1.4
+// @description  Tamizaje salud mental (Id_Base 119): datos de la institución sincronizados entre páginas de la misma ficha, autocompletar por cédula (Comprobador de Derechos + Supersalud: nombres, apellidos, fecha, sexo, afiliación y EAPB), cascada documento/sexo/género, estado civil por edad, validador edad/documento y validador de NIT.
 // @match        https://gesiapps.saludcapital.gov.co/GESI_sistemas/GESI_Form*
 // @grant        GM_xmlhttpRequest
 // @grant        unsafeWindow
@@ -25,7 +25,7 @@
   const ID = {
     // Identificación de la institución (se sincroniza entre todas las páginas de la misma ficha)
     instNombre:      'valorControl20853',   // Nombre de la institución (texto)
-    instNit:         'valorControl20854',   // NIT (texto libre, sin validación de formato)
+    instNit:         'valorControl20854',   // NIT (texto)
     instTipo:        'valorControl20855',   // Tipo de institución (select)
     instOtra:        'valorControl20856',   // Otra, ¿cuál? (texto)
     instSector:      'valorControl20857',   // Sector: Pública / Privada (select)
@@ -51,7 +51,7 @@
     ocupacion:       'valorControl20873',   // select múltiple
     inclusionOficio: 'valorControl20874',
     nacionalidad:    'valorControl20875',
-    razonAbandono:   'valorControl20877'    // select múltiple (NO se automatiza: solo se diligencia a mano)
+    razonAbandono:   'valorControl20877'    // select múltiple
   };
 
   // Tipos de documento: 59=CC 60=RC 61=TI 63=NUIP se tratan como nacionales
@@ -64,11 +64,11 @@
     extranjero: { nacionalidad: '236', pobDif: '4051' }
   };
 
-  // Razón del abandono escolar (razonAbandono) NO va aquí: no debe llevar nada automatizado.
   const FIJOS = {
     etnia: '84',
     inclusionOficio: '4048',
-    ocupacion: '1063'
+    ocupacion: '1063',
+    razonAbandono: '4873'
   };
 
   const GENERO_POR_SEXO = { '67': '70', '68': '71', '69': '4513' };
@@ -83,7 +83,7 @@
   // Campos autocompletados que el usuario puede cambiar a mano (se respeta su cambio)
   const AUTO_IDS = new Set([
     ID.estadoCivil, ID.genero, ID.etnia, ID.pobDif, ID.ocupacion,
-    ID.inclusionOficio, ID.nacionalidad
+    ID.inclusionOficio, ID.nacionalidad, ID.razonAbandono
   ].concat(SRQ.ids));
 
   // Campos de institución que se copian a las demás páginas de la misma ficha
@@ -91,14 +91,10 @@
   const IDS_INSTITUCION = new Set(CAMPOS_INSTITUCION.map(k => ID[k]));
   const LS_PREFIJO = 'tsm:inst:';          // localStorage: un registro por número de ficha (Ficha_fic)
   const LS_VIGENCIA_DIAS = 30;             // los registros más viejos se borran solos
-  // true: al copiar el NIT a otras páginas se escribe el valor SIN disparar eventos, para que el
-  // validador de GESI no se active (por ids repetidos) sobre el campo que se está digitando.
-  const NIT_SIN_EVENTOS = true;
 
   const DEBOUNCE_VALIDADOR_MS = 700;
   const DEBOUNCE_CONSULTA_MS = 2500;
   const POLL_MS = 800;
-  const FICHA_ESTABLE_MS = 1500;           // el número de ficha debe quedar quieto este tiempo para darse por cambiado
 
   // ---- Fuentes de consulta ----
   const BASE_COMPROBADOR = 'https://appb.saludcapital.gov.co/comprobadordederechos/';
@@ -125,17 +121,17 @@
   // REVISAR contra tu script original: al pegarlo se perdieron los signos "$" y estas líneas son
   // una reconstrucción con la convención de ASP.NET.
   const FORM_COMPROBADOR = {
-    noId: 'ctl00MainContenttxtNoId',
+    noId: 'ctl00$MainContent$txtNoId',
     vacios: [
-      'ctl00MainContenttxtConsecutivo',
-      'ctl00MainContenttxtFichaSisben',
-      'ctl00MainContenttxtPriApellido',
-      'ctl00MainContenttxtSegApellido',
-      'ctl00MainContenttxtPriNombre',
-      'ctl00MainContenttxtSegNombre'
+      'ctl00$MainContent$txtConsecutivo',
+      'ctl00$MainContent$txtFichaSisben',
+      'ctl00$MainContent$txtPriApellido',
+      'ctl00$MainContent$txtSegApellido',
+      'ctl00$MainContent$txtPriNombre',
+      'ctl00$MainContent$txtSegNombre'
     ],
-    scriptManager: ['ctl00ctl12','ctl00MainContent$cmdConsultar'],
-    boton: ['ctl00MainContentcmdConsultar', 'Consultar']
+    scriptManager: ['ctl00$ctl12', 'ctl00$MainContent$cmdConsultar'],
+    boton: ['ctl00$MainContent$cmdConsultar', 'Consultar']
   };
 
   /* =====================================================================
@@ -154,6 +150,12 @@
   const par = (id, idx) => { const l = nodos(id); return l[idx] || l[0] || null; };
   const limpio = v => String(v == null ? '' : v).trim();
   const unir = (...p) => p.map(limpio).filter(Boolean).join(' ');
+
+  // Ejecuta un bloque aislado: si falla, no afecta al resto del script
+  function ejecutarSeguro(nombre, fn) {
+    try { fn(); }
+    catch (e) { console.error('[TAMIZAJES SALUD MENTAL] Falló el bloque "' + nombre + '":', e); }
+  }
 
   function refrescarSelect2(el) {
     try {
@@ -310,9 +312,8 @@
    * INSTITUCIÓN: lo diligenciado en una página se copia a las demás páginas de la misma ficha
    *  - Se guarda por número de ficha (Ficha_fic) y se aplica a todos los nodos con esos ids
    *    (páginas ya creadas y páginas que se creen después).
-   *  - Incluye el NIT, que es de diligenciamiento libre (sin validación ni reformateo).
-   *  - Lo que el campo muestra de verdad manda: si GESI carga lo último guardado, o el usuario
-   *    escribe, ese valor pasa a ser el vigente en todas las páginas.
+   *  - Un cambio manual en cualquier página queda como el valor vigente en todas.
+   *  - Si la ficha aún no tiene registro, se toma de lo que ya esté diligenciado en la página.
    * ===================================================================== */
 
   const fichaActual = () => {
@@ -349,44 +350,15 @@
       if (datos[k] === undefined) return;
       nodos(ID[k]).forEach(n => {
         if (n === excepto || n === document.activeElement || n.value === datos[k]) return;
-        if (k === 'instNit' && NIT_SIN_EVENTOS) { n.value = datos[k]; return; }
         setValor(n, datos[k], { force: true });
       });
     });
   }
 
-  // Cada número de ficha es un formato independiente: lo de una ficha nunca pasa a otra.
-  //  - fichaVigente: ficha confirmada sobre la que se sincroniza (el número debe quedar quieto un momento,
-  //    para no tratar como fichas los números a medio digitar).
-  //  - Al cambiar de ficha dentro de la misma carga de página, los campos de institución que todavía
-  //    muestran lo de la ficha anterior se vacían; lo que trae la ficha nueva se respeta.
-  let fichaVigente = null;
-  let fichaVista = null;
-  let fichaVistaDesde = 0;
-
-  function vaciarInstitucionDeFichaAnterior(previa) {
-    const datos = leerInstitucion(previa);
-    CAMPOS_INSTITUCION.forEach(k => {
-      if (datos[k] === undefined || datos[k] === '') return;
-      nodos(ID[k]).forEach(n => {
-        if (n.value !== datos[k]) return;      // valor distinto: pertenece a la ficha nueva
-        if (k === 'instNit' && NIT_SIN_EVENTOS) n.value = '';
-        else setValor(n, '', { force: true });
-      });
-    });
-  }
-
-  function cambiarDeFicha(nueva) {
-    const previa = fichaVigente;
-    fichaVigente = nueva;
-    if (previa) vaciarInstitucionDeFichaAnterior(previa);
-    document.querySelectorAll('[data-tsm-visto]').forEach(n => n.removeAttribute('data-tsm-visto'));
-  }
-
   // El usuario cambió un campo de institución: pasa a ser el valor vigente en todas las páginas
   function alCambiarInstitucion(el) {
     const ficha = fichaActual();
-    if (!ficha || ficha !== fichaVigente) return;   // ficha aún sin confirmar: lo toma el polling cuando se estabilice
+    if (!ficha) return;                      // sin número de ficha aún: lo toma el polling cuando exista
     const k = CAMPOS_INSTITUCION.find(c => ID[c] === el.id);
     if (!k) return;
     const datos = leerInstitucion(ficha);
@@ -395,46 +367,19 @@
     aplicarInstitucion(datos, el);
   }
 
-  // Respaldo por polling. Regla: lo que el campo muestra de verdad manda sobre lo guardado.
-  //  - Si un campo cambió sin eventos (GESI cargó lo guardado, o se recargó la página), ese valor
-  //    pasa a ser el vigente y se copia a las demás páginas de la ficha.
-  //  - Un campo nuevo y vacío (página recién creada) recibe el valor vigente.
+  // Respaldo por polling: páginas nuevas, ficha que se digita después y valores puestos por GESI sin eventos
   function sincronizarInstitucion() {
     const ficha = fichaActual();
-    const ahora = Date.now();
-    if (fichaVista === null) {                 // primera lectura al cargar la página: la ficha ya viene definida
-      fichaVista = ficha;
-      fichaVistaDesde = 0;
-      if (ficha) fichaVigente = ficha;
-    }
-    if (ficha !== fichaVista) { fichaVista = ficha; fichaVistaDesde = ahora; }
     if (!ficha) return;
-    if (ficha !== fichaVigente) {
-      if (ahora - fichaVistaDesde < FICHA_ESTABLE_MS) return;   // todavía digitando el número de ficha
-      cambiarDeFicha(ficha);
-    }
     const datos = leerInstitucion(ficha);
-    let cambio = false;
-
+    let nuevo = false;
     CAMPOS_INSTITUCION.forEach(k => {
-      nodos(ID[k]).forEach(n => {
-        const visto = n.getAttribute('data-tsm-visto');
-        const valor = n.value;
-        if (visto === null) {
-          // Primera vez que se ve este campo: si ya trae valor, es el real (p. ej. lo último guardado)
-          if (valor !== '' && datos[k] !== valor) { datos[k] = valor; cambio = true; }
-        } else if (visto !== valor && valor !== '' && datos[k] !== valor) {
-          // Cambió sin que el script lo escribiera: es el nuevo valor vigente
-          datos[k] = valor; cambio = true;
-        }
-      });
+      if (datos[k] !== undefined) return;
+      const fuente = nodos(ID[k]).find(n => n.value !== '');
+      if (fuente) { datos[k] = fuente.value; nuevo = true; }
     });
-
-    if (cambio) guardarInstitucion(ficha, datos);
+    if (nuevo) guardarInstitucion(ficha, datos);
     aplicarInstitucion(datos, null);
-
-    // Se anota lo que cada campo muestra ahora, para detectar cambios en la próxima vuelta
-    CAMPOS_INSTITUCION.forEach(k => nodos(ID[k]).forEach(n => n.setAttribute('data-tsm-visto', n.value)));
   }
 
   function aplicarSRQ() {
@@ -899,7 +844,6 @@
 
     // --- Reglas: solo acciones reales del usuario
     if (!e.isTrusted || tipo === 'keyup') return;
-
     if (tipo === 'blur' && id !== ID.fechaNac) return;
 
     if (id === ID.tipoDoc) {
@@ -937,7 +881,6 @@
     const clave = claveFicha();
     if (claveAnterior !== null && clave !== claveAnterior) {
       document.querySelectorAll('[data-tsm-manual]').forEach(n => n.removeAttribute('data-tsm-manual'));
-      document.querySelectorAll('[data-tsm-visto]').forEach(n => n.removeAttribute('data-tsm-visto'));
       nodos(ID.fechaNac).forEach(n => n.setAttribute('data-tsm-ultima', n.value));
       ultimaClave = '';
     }
@@ -952,14 +895,110 @@
     });
 
     sincronizarInstitucion();
-    // NIT libre: sin validación de formato; se desactiva el historial de autocompletar del navegador
-    nodos(ID.instNit).forEach(n => { if (n.getAttribute('autocomplete') !== 'off') n.setAttribute('autocomplete', 'off'); });
     aplicarSRQ();
   }
 
   limpiarInstitucionesViejas();
   setInterval(poll, POLL_MS);
   poll();
+
+  /* =====================================================================
+   * VALIDADOR DE NIT (marca en rojo si no cumple)
+   * Válido: vacío (no se alerta), o solo dígitos con un guion opcional antes del último dígito,
+   *   entre 9 y 10 dígitos y máximo 11 caracteres en total.
+   *   Ej.: 901034401-5 · 123456789-0 · 123456789 · 1234567890
+   * Se detecta por ID (NIT_IDS) y, como respaldo, por la palabra "NIT" (o "identificación tributaria")
+   * en cualquiera de los 3 textos que preceden al campo.
+   * Es independiente de los demás bloques: solo pinta/despinta el propio campo NIT.
+   * ===================================================================== */
+  ejecutarSeguro('Validador NIT', function () {
+    // NIT de la institución de esta base (ID.instNit). Si otra página tuviera otro campo NIT, se detecta por la etiqueta.
+    const NIT_IDS = [ID.instNit];
+    const FONDO_ERROR = '#ffb3b3';
+    const BORDE_ERROR = '#d00000';
+    const MENSAJE = 'NIT inválido: mínimo 9 dígitos y máximo 11 caracteres contando el guion (ej. 123456789-0)';
+    const TIPOS_NIT = ['text', 'number', 'tel', 'search'];
+    // Textos "ruido" que se ignoran al buscar la etiqueta (asteriscos, dos puntos, guiones, paréntesis vacíos...)
+    const RE_RUIDO = /^[\s*:.\-–—_()]*$/;
+
+    const normNit = (s) => String(s || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim();
+
+    function nitValido(v) {
+      v = String(v == null ? '' : v).trim();
+      if (!v) return true;
+      if (v.length > 11) return false;
+      if (!/^\d+(-\d)?$/.test(v)) return false;
+      const digitos = v.replace('-', '').length;
+      return digitos >= 9 && digitos <= 10;
+    }
+
+    const cacheNit = new WeakMap();   // input -> true/false (¿es el campo NIT?)
+    const nitConocidos = new Set();   // campos NIT ya identificados (se revalidan periódicamente)
+
+    // Retrocede desde el input hasta 3 textos de etiqueta; si antes aparece otro campo, se detiene
+    function esCampoNIT(el) {
+      if (!el || el.tagName !== 'INPUT') return false;
+      if (NIT_IDS.indexOf(el.id) >= 0) return true;
+      const tipo = (el.getAttribute('type') || 'text').toLowerCase();
+      if (TIPOS_NIT.indexOf(tipo) < 0) return false;
+      if (cacheNit.has(el)) return cacheNit.get(el);
+      let res = false, textos = 0;
+      const w = document.createTreeWalker(document.body, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT);
+      w.currentNode = el;
+      for (let i = 0; i < 25 && textos < 3; i++) {
+        const n = w.previousNode();
+        if (!n) break;
+        if (n.nodeType === 1) {
+          const tag = n.tagName;
+          if (tag === 'SELECT' || tag === 'TEXTAREA' || (tag === 'INPUT' && n.type !== 'hidden')) break;
+          continue;
+        }
+        const tx = (n.nodeValue || '').trim();
+        if (!tx || RE_RUIDO.test(tx)) continue;
+        textos++;
+        if (/\bnit\b|identificacion tributaria/.test(normNit(tx))) { res = true; break; }
+      }
+      cacheNit.set(el, res);
+      return res;
+    }
+
+    function marcarNit(el) {
+      if (nitValido(el.value)) {
+        if (el.getAttribute('data-nit-error') === '1') {
+          el.removeAttribute('data-nit-error');
+          el.style.removeProperty('background-color');
+          el.style.removeProperty('border-color');
+          el.removeAttribute('title');
+        }
+      } else {
+        el.setAttribute('data-nit-error', '1');
+        el.style.setProperty('background-color', FONDO_ERROR, 'important');
+        el.style.setProperty('border-color', BORDE_ERROR, 'important');
+        el.title = MENSAJE;
+      }
+    }
+
+    // Delegación en document (captura): sirve aunque GESI reconstruya el DOM
+    ['input', 'change', 'focusout', 'keyup'].forEach((ev) => {
+      document.addEventListener(ev, (e) => {
+        if (esCampoNIT(e.target)) { nitConocidos.add(e.target); marcarNit(e.target); }
+      }, true);
+    });
+
+    // Revisión periódica: valores puestos por JS sin eventos y páginas creadas después
+    function revisarNit() {
+      NIT_IDS.forEach((id) => document.querySelectorAll('[id="' + id + '"]').forEach((el) => nitConocidos.add(el)));
+      document.querySelectorAll('input[type="text"], input[type="number"], input[type="tel"], input[type="search"], input:not([type])').forEach((el) => {
+        if (!cacheNit.has(el) && esCampoNIT(el)) nitConocidos.add(el);
+      });
+      nitConocidos.forEach((el) => {
+        if (!el.isConnected) { nitConocidos.delete(el); return; }
+        marcarNit(el);
+      });
+    }
+    setInterval(revisarNit, 1500);
+    revisarNit();
+  });
 
   /* =====================================================================
    * DIAGNÓSTICO: en la consola escribir  tamizajesSMDiagnostico()
@@ -975,5 +1014,5 @@
     console.log('Edad calculada:', f ? edadDe(f.value) : null, '| Ficha:', claveFicha(), '| Última consulta:', ultimaClave || '(ninguna)');
   };
 
-  console.log('[TAMIZAJES SALUD MENTAL] v1.8 activo');
+  console.log('[TAMIZAJES SALUD MENTAL] v1.4 activo');
 })();
