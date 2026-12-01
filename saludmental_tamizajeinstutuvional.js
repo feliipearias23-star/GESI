@@ -1,9 +1,8 @@
-
 // ==UserScript==
 // @name         TAMIZAJES SALUD MENTAL
 // @namespace    UTIS_GESI
-// @version      1.4
-// @description  Tamizaje salud mental (Id_Base 119): datos de la institución sincronizados entre páginas de la misma ficha (con validación de NIT), autocompletar por cédula (Comprobador de Derechos + Supersalud: nombres, apellidos, fecha, sexo, afiliación y EAPB), cascada documento/sexo/género, estado civil por edad y validador edad/documento.
+// @version      1.6
+// @description  Tamizaje salud mental (Id_Base 119): datos de la institución sincronizados entre páginas de la misma ficha, autocompletar por cédula (Comprobador de Derechos + Supersalud: nombres, apellidos, fecha, sexo, afiliación y EAPB), cascada documento/sexo/género, estado civil por edad y validador edad/documento.
 // @match        https://gesiapps.saludcapital.gov.co/GESI_sistemas/GESI_Form*
 // @grant        GM_xmlhttpRequest
 // @grant        unsafeWindow
@@ -26,7 +25,6 @@
   const ID = {
     // Identificación de la institución (se sincroniza entre todas las páginas de la misma ficha)
     instNombre:      'valorControl20853',   // Nombre de la institución (texto)
-    instNit:         'valorControl20854',   // NIT (texto)
     instTipo:        'valorControl20855',   // Tipo de institución (select)
     instOtra:        'valorControl20856',   // Otra, ¿cuál? (texto)
     instSector:      'valorControl20857',   // Sector: Pública / Privada (select)
@@ -88,7 +86,7 @@
   ].concat(SRQ.ids));
 
   // Campos de institución que se copian a las demás páginas de la misma ficha
-  const CAMPOS_INSTITUCION = ['instNombre', 'instNit', 'instTipo', 'instOtra', 'instSector', 'instModalidad'];
+  const CAMPOS_INSTITUCION = ['instNombre', 'instTipo', 'instOtra', 'instSector', 'instModalidad'];
   const IDS_INSTITUCION = new Set(CAMPOS_INSTITUCION.map(k => ID[k]));
   const LS_PREFIJO = 'tsm:inst:';          // localStorage: un registro por número de ficha (Ficha_fic)
   const LS_VIGENCIA_DIAS = 30;             // los registros más viejos se borran solos
@@ -238,44 +236,6 @@
     d.style.cssText = 'font-size:12px;padding:6px;margin-top:4px;border-radius:4px;' + ESTILO_AVISO[tipo];
     ref.parentNode.appendChild(d);
     if (segundos) setTimeout(() => d.remove(), segundos * 1000);
-  }
-
-  /* =====================================================================
-   * NIT: 10 dígitos numéricos (8999993337) u 11 caracteres con guion (899999333-7)
-   *  - Mientras se digita: solo dígitos y, como máximo, un guion después del 9.º dígito.
-   *  - Si no cumple el formato, el campo se marca en rojo (vacío no se marca).
-   * ===================================================================== */
-
-  const NIT_VALIDO = /^(\d{10}|\d{9}-\d)$/;
-  const CL_NIT = 'tsm-aviso-nit';
-
-  function normalizarNit(el) {
-    const raw = el.value.replace(/[^\d-]/g, '');
-    let out;
-    if (raw.indexOf('-') === 9) {
-      out = raw.slice(0, 9) + '-' + raw.slice(10).replace(/-/g, '').slice(0, 1);
-    } else {
-      out = raw.replace(/-/g, '').slice(0, 10);   // guion en otra posición: se descarta
-    }
-    if (out !== el.value) el.value = out;
-  }
-
-  // El mensaje es por campo (no global), porque la misma ficha puede tener varios nodos de NIT
-  function validarNit(el, conAviso) {
-    if (!el) return;
-    const v = limpio(el.value);
-    const mal = v !== '' && !NIT_VALIDO.test(v);
-    el.style.setProperty('border-color', mal ? '#d32f2f' : '', mal ? 'important' : '');
-    el.style.setProperty('background-color', mal ? '#ffe6e6' : '', mal ? 'important' : '');
-
-    const previo = el.parentNode && el.parentNode.querySelector('.' + CL_NIT);
-    if (!mal) { if (previo) previo.remove(); return; }
-    if (!conAviso || previo || !el.parentNode) return;
-    const d = document.createElement('div');
-    d.className = CL_NIT;
-    d.textContent = '⚠ NIT inválido: use 10 dígitos (8999993337) o 9 dígitos, guion y 1 dígito (899999333-7).';
-    d.style.cssText = 'font-size:12px;padding:6px;margin-top:4px;border-radius:4px;' + ESTILO_AVISO.warn;
-    el.parentNode.appendChild(d);
   }
 
   /* =====================================================================
@@ -878,12 +838,6 @@
     // --- Reglas: solo acciones reales del usuario
     if (!e.isTrusted || tipo === 'keyup') return;
 
-    // --- NIT: se normaliza antes de que se guarde y se copie a las demás páginas
-    if (id === ID.instNit && (tipo === 'input' || tipo === 'change' || tipo === 'blur')) {
-      normalizarNit(t);
-      validarNit(t, tipo !== 'input');   // el mensaje aparece al salir del campo
-    }
-
     if (tipo === 'blur' && id !== ID.fechaNac) return;
 
     if (id === ID.tipoDoc) {
@@ -935,7 +889,6 @@
     });
 
     sincronizarInstitucion();
-    nodos(ID.instNit).forEach(n => validarNit(n, false));   // marca en rojo NIT que llegan por sincronización
     aplicarSRQ();
   }
 
@@ -957,6 +910,5 @@
     console.log('Edad calculada:', f ? edadDe(f.value) : null, '| Ficha:', claveFicha(), '| Última consulta:', ultimaClave || '(ninguna)');
   };
 
-  console.log('[TAMIZAJES SALUD MENTAL] v1.4 activo');
+  console.log('[TAMIZAJES SALUD MENTAL] v1.6 activo');
 })();
-
