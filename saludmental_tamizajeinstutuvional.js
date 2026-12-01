@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         TAMIZAJES SALUD MENTAL
 // @namespace    UTIS_GESI
-// @version      1.5
-// @description  Tamizaje salud mental (Id_Base 119): datos de la institución (incluido el NIT, de diligenciamiento libre) sincronizados entre páginas de la misma ficha respetando lo último guardado, autocompletar por cédula (Comprobador de Derechos + Supersalud: nombres, apellidos, fecha, sexo, afiliación y EAPB), cascada documento/sexo/género, estado civil por edad y validador edad/documento.
+// @version      1.8
+// @description  Tamizaje salud mental (Id_Base 119): datos de la institución (incluido el NIT, de diligenciamiento libre) sincronizados entre páginas de la misma ficha (cada número de ficha es independiente) respetando lo último guardado, autocompletar por cédula (Comprobador de Derechos + Supersalud: nombres, apellidos, fecha, sexo, afiliación y EAPB), cascada documento/sexo/género, estado civil por edad y validador edad/documento.
 // @match        https://gesiapps.saludcapital.gov.co/GESI_sistemas/GESI_Form*
 // @grant        GM_xmlhttpRequest
 // @grant        unsafeWindow
@@ -91,10 +91,14 @@
   const IDS_INSTITUCION = new Set(CAMPOS_INSTITUCION.map(k => ID[k]));
   const LS_PREFIJO = 'tsm:inst:';          // localStorage: un registro por número de ficha (Ficha_fic)
   const LS_VIGENCIA_DIAS = 30;             // los registros más viejos se borran solos
+  // true: al copiar el NIT a otras páginas se escribe el valor SIN disparar eventos, para que el
+  // validador de GESI no se active (por ids repetidos) sobre el campo que se está digitando.
+  const NIT_SIN_EVENTOS = true;
 
   const DEBOUNCE_VALIDADOR_MS = 700;
   const DEBOUNCE_CONSULTA_MS = 2500;
   const POLL_MS = 800;
+  const FICHA_ESTABLE_MS = 1500;           // el número de ficha debe quedar quieto este tiempo para darse por cambiado
 
   // ---- Fuentes de consulta ----
   const BASE_COMPROBADOR = 'https://appb.saludcapital.gov.co/comprobadordederechos/';
@@ -345,15 +349,44 @@
       if (datos[k] === undefined) return;
       nodos(ID[k]).forEach(n => {
         if (n === excepto || n === document.activeElement || n.value === datos[k]) return;
+        if (k === 'instNit' && NIT_SIN_EVENTOS) { n.value = datos[k]; return; }
         setValor(n, datos[k], { force: true });
       });
     });
   }
 
+  // Cada número de ficha es un formato independiente: lo de una ficha nunca pasa a otra.
+  //  - fichaVigente: ficha confirmada sobre la que se sincroniza (el número debe quedar quieto un momento,
+  //    para no tratar como fichas los números a medio digitar).
+  //  - Al cambiar de ficha dentro de la misma carga de página, los campos de institución que todavía
+  //    muestran lo de la ficha anterior se vacían; lo que trae la ficha nueva se respeta.
+  let fichaVigente = null;
+  let fichaVista = null;
+  let fichaVistaDesde = 0;
+
+  function vaciarInstitucionDeFichaAnterior(previa) {
+    const datos = leerInstitucion(previa);
+    CAMPOS_INSTITUCION.forEach(k => {
+      if (datos[k] === undefined || datos[k] === '') return;
+      nodos(ID[k]).forEach(n => {
+        if (n.value !== datos[k]) return;      // valor distinto: pertenece a la ficha nueva
+        if (k === 'instNit' && NIT_SIN_EVENTOS) n.value = '';
+        else setValor(n, '', { force: true });
+      });
+    });
+  }
+
+  function cambiarDeFicha(nueva) {
+    const previa = fichaVigente;
+    fichaVigente = nueva;
+    if (previa) vaciarInstitucionDeFichaAnterior(previa);
+    document.querySelectorAll('[data-tsm-visto]').forEach(n => n.removeAttribute('data-tsm-visto'));
+  }
+
   // El usuario cambió un campo de institución: pasa a ser el valor vigente en todas las páginas
   function alCambiarInstitucion(el) {
     const ficha = fichaActual();
-    if (!ficha) return;                      // sin número de ficha aún: lo toma el polling cuando exista
+    if (!ficha || ficha !== fichaVigente) return;   // ficha aún sin confirmar: lo toma el polling cuando se estabilice
     const k = CAMPOS_INSTITUCION.find(c => ID[c] === el.id);
     if (!k) return;
     const datos = leerInstitucion(ficha);
@@ -368,7 +401,18 @@
   //  - Un campo nuevo y vacío (página recién creada) recibe el valor vigente.
   function sincronizarInstitucion() {
     const ficha = fichaActual();
+    const ahora = Date.now();
+    if (fichaVista === null) {                 // primera lectura al cargar la página: la ficha ya viene definida
+      fichaVista = ficha;
+      fichaVistaDesde = 0;
+      if (ficha) fichaVigente = ficha;
+    }
+    if (ficha !== fichaVista) { fichaVista = ficha; fichaVistaDesde = ahora; }
     if (!ficha) return;
+    if (ficha !== fichaVigente) {
+      if (ahora - fichaVistaDesde < FICHA_ESTABLE_MS) return;   // todavía digitando el número de ficha
+      cambiarDeFicha(ficha);
+    }
     const datos = leerInstitucion(ficha);
     let cambio = false;
 
@@ -931,5 +975,5 @@
     console.log('Edad calculada:', f ? edadDe(f.value) : null, '| Ficha:', claveFicha(), '| Última consulta:', ultimaClave || '(ninguna)');
   };
 
-  console.log('[TAMIZAJES SALUD MENTAL] v1.5 activo');
+  console.log('[TAMIZAJES SALUD MENTAL] v1.8 activo');
 })();
