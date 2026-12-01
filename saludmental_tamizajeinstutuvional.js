@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         TAMIZAJES SALUD MENTAL
 // @namespace    UTIS_GESI
-// @version      1.6
-// @description  Tamizaje salud mental (Id_Base 119): datos de la institución sincronizados entre páginas de la misma ficha, autocompletar por cédula (Comprobador de Derechos + Supersalud: nombres, apellidos, fecha, sexo, afiliación y EAPB), cascada documento/sexo/género, estado civil por edad y validador edad/documento.
+// @version      1.5
+// @description  Tamizaje salud mental (Id_Base 119): datos de la institución (incluido el NIT, de diligenciamiento libre) sincronizados entre páginas de la misma ficha respetando lo último guardado, autocompletar por cédula (Comprobador de Derechos + Supersalud: nombres, apellidos, fecha, sexo, afiliación y EAPB), cascada documento/sexo/género, estado civil por edad y validador edad/documento.
 // @match        https://gesiapps.saludcapital.gov.co/GESI_sistemas/GESI_Form*
 // @grant        GM_xmlhttpRequest
 // @grant        unsafeWindow
@@ -25,6 +25,7 @@
   const ID = {
     // Identificación de la institución (se sincroniza entre todas las páginas de la misma ficha)
     instNombre:      'valorControl20853',   // Nombre de la institución (texto)
+    instNit:         'valorControl20854',   // NIT (texto libre, sin validación de formato)
     instTipo:        'valorControl20855',   // Tipo de institución (select)
     instOtra:        'valorControl20856',   // Otra, ¿cuál? (texto)
     instSector:      'valorControl20857',   // Sector: Pública / Privada (select)
@@ -86,7 +87,7 @@
   ].concat(SRQ.ids));
 
   // Campos de institución que se copian a las demás páginas de la misma ficha
-  const CAMPOS_INSTITUCION = ['instNombre', 'instTipo', 'instOtra', 'instSector', 'instModalidad'];
+  const CAMPOS_INSTITUCION = ['instNombre', 'instNit', 'instTipo', 'instOtra', 'instSector', 'instModalidad'];
   const IDS_INSTITUCION = new Set(CAMPOS_INSTITUCION.map(k => ID[k]));
   const LS_PREFIJO = 'tsm:inst:';          // localStorage: un registro por número de ficha (Ficha_fic)
   const LS_VIGENCIA_DIAS = 30;             // los registros más viejos se borran solos
@@ -305,8 +306,9 @@
    * INSTITUCIÓN: lo diligenciado en una página se copia a las demás páginas de la misma ficha
    *  - Se guarda por número de ficha (Ficha_fic) y se aplica a todos los nodos con esos ids
    *    (páginas ya creadas y páginas que se creen después).
-   *  - Un cambio manual en cualquier página queda como el valor vigente en todas.
-   *  - Si la ficha aún no tiene registro, se toma de lo que ya esté diligenciado en la página.
+   *  - Incluye el NIT, que es de diligenciamiento libre (sin validación ni reformateo).
+   *  - Lo que el campo muestra de verdad manda: si GESI carga lo último guardado, o el usuario
+   *    escribe, ese valor pasa a ser el vigente en todas las páginas.
    * ===================================================================== */
 
   const fichaActual = () => {
@@ -360,19 +362,35 @@
     aplicarInstitucion(datos, el);
   }
 
-  // Respaldo por polling: páginas nuevas, ficha que se digita después y valores puestos por GESI sin eventos
+  // Respaldo por polling. Regla: lo que el campo muestra de verdad manda sobre lo guardado.
+  //  - Si un campo cambió sin eventos (GESI cargó lo guardado, o se recargó la página), ese valor
+  //    pasa a ser el vigente y se copia a las demás páginas de la ficha.
+  //  - Un campo nuevo y vacío (página recién creada) recibe el valor vigente.
   function sincronizarInstitucion() {
     const ficha = fichaActual();
     if (!ficha) return;
     const datos = leerInstitucion(ficha);
-    let nuevo = false;
+    let cambio = false;
+
     CAMPOS_INSTITUCION.forEach(k => {
-      if (datos[k] !== undefined) return;
-      const fuente = nodos(ID[k]).find(n => n.value !== '');
-      if (fuente) { datos[k] = fuente.value; nuevo = true; }
+      nodos(ID[k]).forEach(n => {
+        const visto = n.getAttribute('data-tsm-visto');
+        const valor = n.value;
+        if (visto === null) {
+          // Primera vez que se ve este campo: si ya trae valor, es el real (p. ej. lo último guardado)
+          if (valor !== '' && datos[k] !== valor) { datos[k] = valor; cambio = true; }
+        } else if (visto !== valor && valor !== '' && datos[k] !== valor) {
+          // Cambió sin que el script lo escribiera: es el nuevo valor vigente
+          datos[k] = valor; cambio = true;
+        }
+      });
     });
-    if (nuevo) guardarInstitucion(ficha, datos);
+
+    if (cambio) guardarInstitucion(ficha, datos);
     aplicarInstitucion(datos, null);
+
+    // Se anota lo que cada campo muestra ahora, para detectar cambios en la próxima vuelta
+    CAMPOS_INSTITUCION.forEach(k => nodos(ID[k]).forEach(n => n.setAttribute('data-tsm-visto', n.value)));
   }
 
   function aplicarSRQ() {
@@ -875,6 +893,7 @@
     const clave = claveFicha();
     if (claveAnterior !== null && clave !== claveAnterior) {
       document.querySelectorAll('[data-tsm-manual]').forEach(n => n.removeAttribute('data-tsm-manual'));
+      document.querySelectorAll('[data-tsm-visto]').forEach(n => n.removeAttribute('data-tsm-visto'));
       nodos(ID.fechaNac).forEach(n => n.setAttribute('data-tsm-ultima', n.value));
       ultimaClave = '';
     }
@@ -889,6 +908,8 @@
     });
 
     sincronizarInstitucion();
+    // NIT libre: sin validación de formato; se desactiva el historial de autocompletar del navegador
+    nodos(ID.instNit).forEach(n => { if (n.getAttribute('autocomplete') !== 'off') n.setAttribute('autocomplete', 'off'); });
     aplicarSRQ();
   }
 
@@ -910,5 +931,5 @@
     console.log('Edad calculada:', f ? edadDe(f.value) : null, '| Ficha:', claveFicha(), '| Última consulta:', ultimaClave || '(ninguna)');
   };
 
-  console.log('[TAMIZAJES SALUD MENTAL] v1.6 activo');
+  console.log('[TAMIZAJES SALUD MENTAL] v1.5 activo');
 })();
