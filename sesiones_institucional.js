@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         SESIONES INSTITUCIONAL
 // @namespace    https://gesiapps.saludcapital.gov.co/GESI_sistemas/GESI_Form*
-// @version      2026.11.13.1
+// @version      v2.1
 // @description  Institucional: solo se activa en la base Institucional (guard por IDs). Valores por defecto, cascadas documento/sexo/género, sesiones, validador edad/documento, autocompletado por cédula (Comprobador de Derechos + Supersalud), aviso de Tema opcional (líneas 5 y 6), bloqueo de Nombre del grupo, coherencias (Discapacidad vs Categoría, FIES desde 65 años), valores por defecto de Tamizajes, comprobador de documentos Personas vs Tamizajes y validaciones de nombres/documento
 // @author       You
 // @match        https://gesiapps.saludcapital.gov.co/GESI_sistemas/GESI_Form*
@@ -971,59 +971,337 @@
         }); // fin autocompletarPorCedula
 
         // ════════════════════════════════════════════════════════════════
-        // BLOQUE 5 — AVISO: EL TEMA NO ES OBLIGATORIO EN LAS LÍNEAS OPERATIVAS 5 Y 6
-        // ════════════════════════════════════════════════════════════════
-        ejecutarSeguro('Aviso tema opcional', function avisoTemaOpcional() {
+// ════════════════════════════════════════════════════════════════
+// BLOQUE 5 — TEMA SEGÚN LÍNEA OPERATIVA
+//  · Líneas 5 y 6: el campo Tema se bloquea (y se vacía).
+//  · Líneas 1 a 4: Tema es obligatorio (aviso) y se habilita un buscador
+//    que permite elegir VARIOS temas (sin mantener Ctrl).
+//  · Siempre: valorControl18975 = 4116.
+// ════════════════════════════════════════════════════════════════
+ejecutarSeguro('Tema según línea operativa', function temaSegunLinea() {
 
-            const LINEAS_SIN_TEMA = [5, 6];
-            const CLASE_AVISO = 'aviso-tema-opcional';
-            let logHecho = false;
-            let campoLinea = null;
-            let campoTema = null;
+    const LINEAS_SIN_TEMA = [5, 6];
+    const LINEAS_CON_TEMA = [1, 2, 3, 4];
+    const CLASE_AVISO = 'aviso-tema-opcional';
+    const CLASE_BUSCADOR = 'buscador-tema-gesi';
+    const TIPO_AVISO_OBLIGATORIO = 'warn';   // si tu sincronizarAviso usa otro nombre (p. ej. 'error'), cámbialo aquí
 
-            function numeroLinea(campo) {
-                if (!campo) return null;
-                const texto = String(textoElegido(campo) || '').trim();
-                const m = /^(?:l[ií]nea(?:\s+operativa)?\s*)?(\d+)(?!\d)/i.exec(texto) || /(\d+)/.exec(texto);
-                let n = m ? parseInt(m[1], 10) : NaN;
-                if (isNaN(n) && /^\d+$/.test(String(campo.value || '').trim())) n = parseInt(campo.value, 10);
-                return LINEAS_SIN_TEMA.includes(n) ? n : null;
+    const ID_CAMPO_FIJO = 'valorControl18975';
+    const VALOR_CAMPO_FIJO = '4116';
+
+    const WIN = (typeof unsafeWindow !== 'undefined') ? unsafeWindow : window;
+
+    let logHecho = false;
+    let avisoFijoHecho = false;
+    let campoLinea = null;
+    let campoTema = null;
+    let buscador = null;
+
+    // ---------- Línea operativa ----------
+    function numeroLinea(campo) {
+        if (!campo) return null;
+        const texto = String(textoElegido(campo) || '').trim();
+        const m = /^(?:l[ií]nea(?:\s+operativa)?\s*)?(\d+)(?!\d)/i.exec(texto) || /(\d+)/.exec(texto);
+        let n = m ? parseInt(m[1], 10) : NaN;
+        if (isNaN(n) && /^\d+$/.test(String(campo.value || '').trim())) n = parseInt(campo.value, 10);
+        return isNaN(n) ? null : n;
+    }
+
+    // ---------- Utilidades ----------
+    function normalizar(s) {
+        return String(s || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+    }
+
+    function refrescarSelect2(el) {
+        try {
+            const $ = WIN.jQuery;
+            if ($ && $(el).data && $(el).data('select2')) $(el).trigger('change.select2');
+        } catch (e) { /* sin Select2 */ }
+    }
+
+    function contenedorSelect2(el) {
+        const sig = el && el.nextElementSibling;
+        return (sig && sig.classList && sig.classList.contains('select2-container')) ? sig : null;
+    }
+
+    function avisarCambio(el) {
+        refrescarSelect2(el);
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+
+    // ---------- Bloqueo del Tema (sin usar "disabled", para que el valor siga viajando con el formulario) ----------
+    function protegerEventos(el) {
+        if (el.getAttribute('data-tema-guard') === '1') return;
+        el.setAttribute('data-tema-guard', '1');
+        ['mousedown', 'keydown', 'focus', 'click', 'touchstart'].forEach((ev) => {
+            el.addEventListener(ev, (e) => {
+                if (el.getAttribute('data-tema-bloq') !== '1') return;
+                e.preventDefault();
+                e.stopPropagation();
+                if (ev === 'focus') el.blur();
+            }, true);
+        });
+    }
+
+    function bloquearTema(el) {
+        protegerEventos(el);
+        el.setAttribute('data-tema-bloq', '1');
+        el.tabIndex = -1;
+        el.style.pointerEvents = 'none';
+        el.style.opacity = '0.55';
+        el.style.backgroundColor = '#eee';
+        const c = contenedorSelect2(el);
+        if (c) { c.style.pointerEvents = 'none'; c.style.opacity = '0.55'; }
+
+        // Se vacía una sola vez, para no dejar temas de una línea anterior
+        const hayAlgo = el.tagName === 'SELECT'
+            ? Array.from(el.options).some((o) => o.selected && o.value !== '')
+            : el.value !== '';
+        if (hayAlgo) {
+            if (el.tagName === 'SELECT') {
+                Array.from(el.options).forEach((o) => { o.selected = false; });
+                if (!el.multiple) el.selectedIndex = -1;
             }
+            el.value = '';
+            avisarCambio(el);
+        }
+    }
 
-            function evaluar() {
-                // Los campos se guardan en caché mientras sigan en la página:
-                // solo se vuelven a buscar si desaparecen o no se habían encontrado.
-                if (!campoLinea || !campoLinea.isConnected) {
-                    // La línea operativa se reconoce por sus opciones ("6 - Alta externalidad");
-                    // si no aparece, se busca por ID (y por etiqueta como último recurso).
-                    campoLinea =
-                        Array.from(document.querySelectorAll('select'))
-                            .find((s) => Array.from(s.options).some((o) => /alta externalidad/i.test(o.text)))
-                        || localizarCampo(/^l[ií]nea\s+operativa|^linea\b/, 'linea_operativa');
-                }
-                if (!campoTema || !campoTema.isConnected) {
-                    campoTema = localizarCampo(/^tema\b/, 'tema');
-                }
+    function desbloquearTema(el) {
+        if (el.getAttribute('data-tema-bloq') !== '1') return;
+        el.removeAttribute('data-tema-bloq');
+        el.removeAttribute('tabindex');
+        el.style.pointerEvents = '';
+        el.style.opacity = '';
+        el.style.backgroundColor = '';
+        const c = contenedorSelect2(el);
+        if (c) { c.style.pointerEvents = ''; c.style.opacity = ''; }
+    }
 
-                if (!logHecho && campoLinea) {
-                    logHecho = true;
-                    console.log('[Aviso tema] línea operativa:', campoLinea.id, '| tema:', campoTema ? campoTema.id : 'NO ENCONTRADO');
-                }
+    // ---------- Buscador de Tema (selección múltiple) ----------
+    function quitarBuscador() {
+        document.querySelectorAll('.' + CLASE_BUSCADOR).forEach((b) => b.remove());
+        buscador = null;
+    }
 
-                const n = numeroLinea(campoLinea);
+    function crearBuscador(select) {
+        const multiple = !!select.multiple;
 
-                // Si no se ubica el Tema, se avisa igual (estaVacio(null) = true)
-                if (!campoLinea || n === null || !estaVacio(campoTema)) {
-                    quitarAvisos(CLASE_AVISO);
-                    return;
-                }
+        const caja = document.createElement('div');
+        caja.className = CLASE_BUSCADOR;
+        caja.style.cssText = 'position:relative;margin:0 0 6px 0;';
 
-                sincronizarAviso(campoLinea, CLASE_AVISO, 'info',
-                    `ℹ Línea operativa ${n}: el campo Tema no es obligatorio. Si no lo trae, puede dejarlo sin diligenciar.`);
+        const input = document.createElement('input');
+        input.type = 'text';
+        input.placeholder = multiple
+            ? '🔎 Buscar tema (puede marcar varios)…'
+            : '🔎 Buscar tema (escriba número o texto)…';
+        input.autocomplete = 'off';
+        input.style.cssText = 'width:100%;box-sizing:border-box;padding:6px 8px;border:1px solid #888;border-radius:4px;font-size:13px;';
+
+        const lista = document.createElement('div');
+        lista.style.cssText = 'display:none;position:absolute;left:0;right:0;top:34px;z-index:99999;' +
+            'max-height:240px;overflow-y:auto;background:#fff;border:1px solid #888;border-radius:4px;' +
+            'box-shadow:0 4px 10px rgba(0,0,0,.2);';
+
+        const chips = document.createElement('div');
+        chips.style.cssText = 'display:flex;flex-wrap:wrap;gap:4px;margin-top:4px;';
+
+        caja.appendChild(input);
+        caja.appendChild(lista);
+        caja.appendChild(chips);
+        caja._for = select;
+
+        let coincidencias = [];
+
+        function opciones() {
+            return Array.from(select.options).filter((o) => o.value !== '' && String(o.text).trim() !== '');
+        }
+
+        function seleccionadas() {
+            return opciones().filter((o) => o.selected);
+        }
+
+        function pintarChips() {
+            chips.innerHTML = '';
+            if (!multiple) return;
+            seleccionadas().forEach((op) => {
+                const chip = document.createElement('span');
+                chip.style.cssText = 'display:inline-flex;align-items:center;gap:4px;background:#e3f2fd;' +
+                    'border:1px solid #90caf9;border-radius:12px;padding:2px 8px;font-size:12px;';
+                const txt = document.createElement('span');
+                txt.textContent = op.text;
+                const x = document.createElement('span');
+                x.textContent = '×';
+                x.title = 'Quitar';
+                x.style.cssText = 'cursor:pointer;font-weight:bold;color:#b30000;';
+                x.addEventListener('mousedown', (e) => {
+                    e.preventDefault();
+                    op.selected = false;
+                    avisarCambio(select);
+                    pintarChips();
+                    if (lista.style.display === 'block') pintar();
+                });
+                chip.appendChild(txt);
+                chip.appendChild(x);
+                chips.appendChild(chip);
+            });
+        }
+
+        function elegir(op) {
+            if (multiple) {
+                op.selected = !op.selected;          // agrega o quita, sin tocar las demás
+                avisarCambio(select);
+                pintarChips();
+                pintar();                            // la lista sigue abierta para marcar más
+                if (seleccionadas().length) quitarAvisos(CLASE_AVISO);
+            } else {
+                select.value = op.value;
+                avisarCambio(select);
+                input.value = '';
+                lista.style.display = 'none';
+                quitarAvisos(CLASE_AVISO);
             }
+        }
 
-            vigilar(evaluar);
-        }); // fin avisoTemaOpcional
+        function pintar() {
+            const tokens = normalizar(input.value).split(/\s+/).filter(Boolean);
+            coincidencias = opciones()
+                .filter((o) => { const t = normalizar(o.text); return tokens.every((k) => t.indexOf(k) >= 0); })
+                .slice(0, 50);
+
+            lista.innerHTML = '';
+            if (!coincidencias.length) {
+                const v = document.createElement('div');
+                v.textContent = 'Sin coincidencias';
+                v.style.cssText = 'padding:6px 8px;font-size:12px;color:#777;';
+                lista.appendChild(v);
+            }
+            coincidencias.forEach((op) => {
+                const marcada = multiple && op.selected;
+                const it = document.createElement('div');
+                it.textContent = (marcada ? '✓ ' : '') + op.text;
+                it.style.cssText = 'padding:6px 8px;font-size:13px;cursor:pointer;border-bottom:1px solid #eee;' +
+                    (marcada ? 'background:#e8f5e9;font-weight:bold;' : '');
+                it.addEventListener('mouseenter', () => { it.style.background = '#e3f2fd'; });
+                it.addEventListener('mouseleave', () => { it.style.background = marcada ? '#e8f5e9' : ''; });
+                it.addEventListener('mousedown', (e) => { e.preventDefault(); elegir(op); });
+                lista.appendChild(it);
+            });
+            lista.style.display = 'block';
+        }
+
+        input.addEventListener('input', pintar);
+        input.addEventListener('focus', pintar);
+        input.addEventListener('blur', () => { setTimeout(() => { lista.style.display = 'none'; }, 150); });
+        input.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter') {
+                e.preventDefault();
+                if (coincidencias[0]) elegir(coincidencias[0]);
+            } else if (e.key === 'Escape') {
+                lista.style.display = 'none';
+            }
+        });
+
+        // Si el usuario cambia el select por otro medio (Ctrl+clic, Select2), se actualizan las etiquetas
+        select.addEventListener('change', pintarChips);
+
+        caja._pintarChips = pintarChips;
+        select.parentNode.insertBefore(caja, select);
+        pintarChips();
+        return caja;
+    }
+
+    function asegurarBuscador() {
+        if (!campoTema || campoTema.tagName !== 'SELECT') return;
+        if (buscador && (!buscador.isConnected || buscador._for !== campoTema)) quitarBuscador();
+        if (!buscador) buscador = crearBuscador(campoTema);
+        buscador.style.display = '';
+        if (buscador._pintarChips) buscador._pintarChips();
+    }
+
+    function ocultarBuscador() {
+        if (buscador) buscador.style.display = 'none';
+    }
+
+    // ---------- Campo fijo: valorControl18975 = 4116 ----------
+    function aplicarCampoFijo() {
+        document.querySelectorAll('[id="' + ID_CAMPO_FIJO + '"]').forEach((el) => {
+            if (el.value === VALOR_CAMPO_FIJO) return;
+            if (el.tagName === 'SELECT' && !Array.from(el.options).some((o) => o.value === VALOR_CAMPO_FIJO)) {
+                if (!avisoFijoHecho) {
+                    avisoFijoHecho = true;
+                    console.warn('[Tema] ' + ID_CAMPO_FIJO + ' no tiene una opción con valor ' + VALOR_CAMPO_FIJO);
+                }
+                return;
+            }
+            el.value = VALOR_CAMPO_FIJO;
+            avisarCambio(el);
+        });
+    }
+
+    // ---------- Evaluación (la llama vigilar) ----------
+    function evaluar() {
+        aplicarCampoFijo();
+
+        if (!campoLinea || !campoLinea.isConnected) {
+            campoLinea =
+                Array.from(document.querySelectorAll('select'))
+                    .find((s) => Array.from(s.options).some((o) => /alta externalidad/i.test(o.text)))
+                || localizarCampo(/^l[ií]nea\s+operativa|^linea\b/, 'linea_operativa');
+        }
+        if (!campoTema || !campoTema.isConnected) {
+            campoTema = localizarCampo(/^tema\b/, 'tema');
+        }
+
+        if (!logHecho && campoLinea) {
+            logHecho = true;
+            console.log('[Tema] línea operativa:', campoLinea.id, '| tema:', campoTema ? campoTema.id : 'NO ENCONTRADO',
+                campoTema && campoTema.multiple ? '(múltiple)' : '');
+        }
+
+        if (!campoLinea || !campoTema) {
+            quitarAvisos(CLASE_AVISO);
+            return;
+        }
+
+        const n = numeroLinea(campoLinea);
+
+        // Líneas 5 y 6: Tema bloqueado
+        if (LINEAS_SIN_TEMA.includes(n)) {
+            bloquearTema(campoTema);
+            ocultarBuscador();
+            sincronizarAviso(campoLinea, CLASE_AVISO, 'info',
+                `ℹ Línea operativa ${n}: el campo Tema no aplica y quedó bloqueado.`);
+            return;
+        }
+
+        // Cualquier otra línea: Tema habilitado
+        desbloquearTema(campoTema);
+
+        // Líneas 1 a 4: Tema obligatorio + buscador
+        if (LINEAS_CON_TEMA.includes(n)) {
+            asegurarBuscador();
+            const vacio = campoTema.tagName === 'SELECT'
+                ? !Array.from(campoTema.options).some((o) => o.selected && o.value !== '')
+                : estaVacio(campoTema);
+            if (vacio) {
+                sincronizarAviso(campoTema, CLASE_AVISO, TIPO_AVISO_OBLIGATORIO,
+                    `⚠ Línea operativa ${n}: el campo Tema es obligatorio. Selecciónelo (puede usar el buscador de arriba).`);
+            } else {
+                quitarAvisos(CLASE_AVISO);
+            }
+            return;
+        }
+
+        // Sin línea elegida u otro valor
+        ocultarBuscador();
+        quitarAvisos(CLASE_AVISO);
+    }
+
+    vigilar(evaluar);
+}); // fin temaSegunLinea
 
         // ════════════════════════════════════════════════════════════════
         // BLOQUE 6 — BLOQUEAR "NOMBRE DEL GRUPO" (solo base Institucional)
