@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TAMIZAJES SALUD MENTAL
 // @namespace    UTIS_GESI
-// @version      1.6
+// @version      1.8.1
 // @description  Tamizaje salud mental (Id_Base 119): datos de la institución sincronizados entre páginas de la misma ficha, autocompletar por cédula (Comprobador de Derechos + Supersalud: nombres, apellidos, fecha, sexo, afiliación y EAPB), cascada documento/sexo/género, estado civil por edad y validador edad/documento.
 // @match        https://gesiapps.saludcapital.gov.co/GESI_sistemas/GESI_Form*
 // @grant        GM_xmlhttpRequest
@@ -29,6 +29,7 @@
     instOtra:        'valorControl20856',   // Otra, ¿cuál? (texto)
     instSector:      'valorControl20857',   // Sector: Pública / Privada (select)
     instModalidad:   'valorControl20858',   // Modalidad: Internado / Externado / Mixta (select)
+    instNit:          'valorControl20854',   // NIT de la institución
 
     // Autocompletar por cédula
     nombre1:         'valorControl20861',   // 1er nombre
@@ -49,8 +50,7 @@
     pobDif:          'valorControl20872',   // select múltiple
     ocupacion:       'valorControl20873',   // select múltiple
     inclusionOficio: 'valorControl20874',
-    nacionalidad:    'valorControl20875',
-    razonAbandono:   'valorControl20877'    // select múltiple (NO se automatiza: solo se diligencia a mano)
+    nacionalidad:    'valorControl20875'
   };
 
   // Tipos de documento: 59=CC 60=RC 61=TI 63=NUIP se tratan como nacionales
@@ -63,7 +63,6 @@
     extranjero: { nacionalidad: '236', pobDif: '4051' }
   };
 
-  // Razón del abandono escolar (razonAbandono) NO va aquí: no debe llevar nada automatizado.
   const FIJOS = {
     etnia: '84',
     inclusionOficio: '4048',
@@ -86,7 +85,7 @@
   ].concat(SRQ.ids));
 
   // Campos de institución que se copian a las demás páginas de la misma ficha
-  const CAMPOS_INSTITUCION = ['instNombre', 'instTipo', 'instOtra', 'instSector', 'instModalidad'];
+  const CAMPOS_INSTITUCION = ['instNombre', 'instNit', 'instTipo', 'instOtra', 'instSector', 'instModalidad'];
   const IDS_INSTITUCION = new Set(CAMPOS_INSTITUCION.map(k => ID[k]));
   const LS_PREFIJO = 'tsm:inst:';          // localStorage: un registro por número de ficha (Ficha_fic)
   const LS_VIGENCIA_DIAS = 30;             // los registros más viejos se borran solos
@@ -357,22 +356,68 @@
     const datos = leerInstitucion(ficha);
     datos[k] = el.value;
     guardarInstitucion(ficha, datos);
+    el.setAttribute('data-tsm-iv', el.value);
     aplicarInstitucion(datos, el);
   }
 
-  // Respaldo por polling: páginas nuevas, ficha que se digita después y valores puestos por GESI sin eventos
+  function guardarInstitucionAlGuardar(boton) {
+    const ficha = fichaActual();
+    if (!ficha) return;
+
+    const formulario = boton.closest('form');
+    const datos = leerInstitucion(ficha);
+
+    CAMPOS_INSTITUCION.forEach(k => {
+      const selector = '[id="' + ID[k] + '"]';
+      const campo = formulario
+        ? formulario.querySelector(selector)
+        : document.querySelector(selector);
+
+      if (campo) {
+        datos[k] = campo.value;
+        campo.setAttribute('data-tsm-iv', campo.value);
+      }
+    });
+
+    guardarInstitucion(ficha, datos);
+    aplicarInstitucion(datos, null);
+  }
+
+  // Respaldo por polling: detecta cambios hechos por el usuario (aunque no llegue el evento),
+  // páginas nuevas, ficha que se digita después y valores puestos por GESI sin eventos
   function sincronizarInstitucion() {
     const ficha = fichaActual();
     if (!ficha) return;
     const datos = leerInstitucion(ficha);
     let nuevo = false;
+
+    // 1) Cambios del usuario: si un nodo cambió desde la última pasada, ese es el valor vigente
+    CAMPOS_INSTITUCION.forEach(k => {
+      nodos(ID[k]).forEach(n => {
+        const visto = n.getAttribute('data-tsm-iv');
+        if (visto !== null && visto !== n.value) {
+          datos[k] = n.value;
+          nuevo = true;
+        }
+      });
+    });
+
+    // 2) Campos sin registro: se toman de lo ya diligenciado
     CAMPOS_INSTITUCION.forEach(k => {
       if (datos[k] !== undefined) return;
       const fuente = nodos(ID[k]).find(n => n.value !== '');
       if (fuente) { datos[k] = fuente.value; nuevo = true; }
     });
+
     if (nuevo) guardarInstitucion(ficha, datos);
+
+    // 3) Se aplica el valor vigente a todas las páginas
     aplicarInstitucion(datos, null);
+
+    // 4) Línea base para detectar el próximo cambio
+    CAMPOS_INSTITUCION.forEach(k => {
+      nodos(ID[k]).forEach(n => n.setAttribute('data-tsm-iv', n.value));
+    });
   }
 
   function aplicarSRQ() {
@@ -838,6 +883,12 @@
     // --- Reglas: solo acciones reales del usuario
     if (!e.isTrusted || tipo === 'keyup') return;
 
+    // Institución: lo que el usuario escribe/elige pasa a ser el valor vigente en todas las páginas
+    if (IDS_INSTITUCION.has(id) && (tipo === 'change' || tipo === 'input')) {
+      alCambiarInstitucion(t);
+      return;
+    }
+
     if (tipo === 'blur' && id !== ID.fechaNac) return;
 
     if (id === ID.tipoDoc) {
@@ -849,8 +900,8 @@
       aplicarGenero(indiceDe(t), true);
     } else if (id === ID.fechaNac) {
       reaccionarFecha(t, indiceDe(t));
-    } else if (IDS_INSTITUCION.has(id) && (tipo === 'change' || tipo === 'input')) {
-      alCambiarInstitucion(t);
+    } else if (id === 'botonActualizarInformacion' && tipo === 'click') {
+      guardarInstitucionAlGuardar(t);
     } else if (AUTO_IDS.has(id) && (tipo === 'change' || tipo === 'input')) {
       t.setAttribute('data-tsm-manual', '1'); // el usuario cambió a mano: se respeta
     }
@@ -858,6 +909,12 @@
 
   // "input" se dispara antes que "change" y antes que la validación nativa de GESI
   ['input', 'change', 'blur', 'keyup'].forEach(ev => document.addEventListener(ev, alEvento, true));
+
+  // El botón de guardar también guarda la institución (clic real del usuario)
+  document.addEventListener('click', e => {
+    const t = e.target && e.target.closest ? e.target.closest('#botonActualizarInformacion') : null;
+    if (t && e.isTrusted) guardarInstitucionAlGuardar(t);
+  }, true);
 
   /* =====================================================================
    * RESPALDO POR POLLING (GESI cambia valores por JS sin eventos)
@@ -876,6 +933,16 @@
     if (claveAnterior !== null && clave !== claveAnterior) {
       document.querySelectorAll('[data-tsm-manual]').forEach(n => n.removeAttribute('data-tsm-manual'));
       nodos(ID.fechaNac).forEach(n => n.setAttribute('data-tsm-ultima', n.value));
+      nodos(ID.instNit).forEach(n => setValor(n, '', { force: true }));
+      CAMPOS_INSTITUCION.forEach(k => nodos(ID[k]).forEach(n => n.setAttribute('data-tsm-iv', n.value)));
+
+      const ficha = fichaActual();
+      if (ficha) {
+        const datos = leerInstitucion(ficha);
+        delete datos.instNit;
+        guardarInstitucion(ficha, datos);
+      }
+
       ultimaClave = '';
     }
     claveAnterior = clave;
@@ -910,5 +977,5 @@
     console.log('Edad calculada:', f ? edadDe(f.value) : null, '| Ficha:', claveFicha(), '| Última consulta:', ultimaClave || '(ninguna)');
   };
 
-  console.log('[TAMIZAJES SALUD MENTAL] v1.6 activo');
+  console.log('[TAMIZAJES SALUD MENTAL] v1.8 activo');
 })();
