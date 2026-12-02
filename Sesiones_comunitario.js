@@ -116,7 +116,7 @@
                     }
                 }
 
-            }, 400);
+            }, );
 
         } catch (error) {
             console.error(error);
